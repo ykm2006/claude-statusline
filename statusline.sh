@@ -21,6 +21,11 @@ input=$(cat)
 
 # Extract data
 model=$(echo "$input" | jq -r '.model.display_name // "Unknown"')
+# Effort after the model name, e.g. "Opus 5.5｜High" (omitted when absent)
+effort=$(echo "$input" | jq -r '.effort.level // empty')
+if [ -n "$effort" ]; then
+  model="${model}｜$(echo "${effort:0:1}" | tr '[:lower:]' '[:upper:]')${effort:1}"
+fi
 context_size=$(echo "$input" | jq -r '.context_window.context_window_size // 200000')
 session_id=$(echo "$input" | jq -r '.session_id // "unknown"')
 
