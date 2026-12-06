@@ -10,6 +10,7 @@ render() { # render <sid> <total_input> <in> <out> <cache_read>
   jq -n --arg sid "$1" --argjson ti "$2" --argjson in "$3" --argjson out "$4" --argjson cr "$5" '{
     session_id: $sid,
     model: { id: "claude-opus-4-8", display_name: "Opus 4.8" },
+    effort: { level: "high" },
     context_window: {
       total_input_tokens: $ti,
       total_output_tokens: $out,
