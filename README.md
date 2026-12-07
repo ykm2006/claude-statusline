@@ -107,9 +107,15 @@ chmod +x ~/.claude/statusline.sh
 
 | ファイル | 用途 |
 |----------|------|
-| `.sl_session.json` | セッション開始時刻と累積消費トークン (`ts`, `cum`) |
-| `.sl_last_state.json` | 直前レンダー時の状態 (`sid`, `tok`, `ts`) |
-| `.sl_compress.json` | 圧縮回数カウント (`sid`, `count`) |
+| `.sl/<session_id>` | セッションごとの状態 1 行：`<開始時刻> <累積消費トークン> <直前の占有量> <圧縮回数>` |
+
+セッションごとにファイルを分けているので、複数セッションを並べても数字が混ざりません。
+
+## 軽さについて（Windows の Git Bash）
+
+Git Bash（cygwin）では fork が高コストで、描画の途中で fork が中断されると、固まった孤児 bash が残り続けることがあります。このスクリプトは 1 回の描画で fork するのを `jq` の 1 回だけに抑えています（stdin は組み込みの `read`、時刻は `printf '%(...)T'`、計算と整形は 1 つの jq プログラムの中）。
+
+以前の版は 1 回の描画で 40〜50 回 fork しており、Windows では 1 回あたり約 8.6 秒かかって、孤児 bash が 1 日に 100 本ほどたまりました。この版は 0.5 秒前後です。
 
 ## テスト
 
@@ -123,8 +129,7 @@ bash test-statusline.sh
 
 ```bash
 rm ~/.claude/statusline.sh
-rm ~/.claude/.sl_session.json ~/.claude/.sl_last_state.json
-rm ~/.claude/.sl_compress.json
+rm -r ~/.claude/.sl
 ```
 
 `~/.claude/settings.json` から `"statusLine"` のエントリを削除する。

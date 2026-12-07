@@ -1,201 +1,128 @@
 #!/bin/bash
-# Claude Code Enhanced Status Line
+# Claude Code Enhanced Status Line (low-fork edition, 2026-11-05)
 # Cross-platform: macOS / Linux / Windows (Git Bash) / WSL
 # Based on: https://dev.classmethod.jp/articles/less-than-greater-than-claude-code/
-# Model | Context | In/Cache/Out | Remaining | ETA | Compression | Burn Rate
+# Line 1: Model | Context | In/Cache/Out | Remaining | ETA | Compression
 # Line 2: Burn rate | real Anthropic rate limits (5h / 7d windows)
 #
 # Requires Claude Code v2.1.132+ (context_window.total_input_tokens = current
 # context occupancy, current_usage breakdown available; rate_limits present
 # for subscription/Pro/Max sessions).
+#
+# Why this shape: on Windows (Git Bash / cygwin) every fork is expensive and
+# a fork interrupted mid-handshake leaves an orphan bash stuck forever
+# (1 thread, 0 CPU). The previous version forked 40-50 times per render and
+# leaked ~100 orphans/day. This version forks exactly once (the jq call):
+#   - stdin is read with the `read` builtin (with a timeout, never hangs)
+#   - time is taken / formatted with printf '%(...)T' (builtin)
+#   - all arithmetic and formatting happen inside the single jq program
+#   - state is read/written with builtins, one file per session
+#     (the old shared .sl_*.json files mixed numbers across sessions)
 
-# Ensure jq is on PATH (Windows/Git Bash may need ~/bin)
 export PATH="$HOME/bin:$PATH"
 
-CLAUDE_DIR="$HOME/.claude"
-SESSION_FILE="$CLAUDE_DIR/.sl_session.json"
-LAST_STATE_FILE="$CLAUDE_DIR/.sl_last_state.json"
-COMPRESS_FILE="$CLAUDE_DIR/.sl_compress.json"
+STATE_DIR="$HOME/.claude/.sl"
+US=$'\x1f'   # field separator: non-whitespace, so empty fields survive `read`
 
-input=$(cat)
+IFS= read -r -d '' -t 5 input
+printf -v now '%(%s)T' -1
 
-# Extract data
-model=$(echo "$input" | jq -r '.model.display_name // "Unknown"')
-# Effort after the model name, e.g. "Opus 5.5｜High" (omitted when absent)
-effort=$(echo "$input" | jq -r '.effort.level // empty')
-if [ -n "$effort" ]; then
-  model="${model}｜$(echo "${effort:0:1}" | tr '[:lower:]' '[:upper:]')${effort:1}"
+# --- Per-session state: "<start_ts> <cum_tokens> <last_occupancy> <compress_count>"
+sid="unknown"
+if [[ $input =~ \"session_id\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+  sid="${BASH_REMATCH[1]//[^A-Za-z0-9_-]/}"
 fi
-context_size=$(echo "$input" | jq -r '.context_window.context_window_size // 200000')
-session_id=$(echo "$input" | jq -r '.session_id // "unknown"')
+state_file="$STATE_DIR/$sid"
+[[ -d $STATE_DIR ]] || mkdir -p "$STATE_DIR"
 
-# v2.1.132+: total_input_tokens = tokens currently in the context window
-# (input + cache_creation + cache_read). Use it directly — no lossy
-# roundtrip through the integer used_percentage.
-current_used=$(echo "$input" | jq -r '.context_window.total_input_tokens // 0')
-
-# Latest API call breakdown (v2.1.132+). Falls back to 0 on older versions.
-cu_in=$(echo "$input" | jq -r '.context_window.current_usage.input_tokens // 0')
-cu_out=$(echo "$input" | jq -r '.context_window.current_usage.output_tokens // 0')
-cu_cache_read=$(echo "$input" | jq -r '.context_window.current_usage.cache_read_input_tokens // 0')
-
-# Real Anthropic rate limits (subscription sessions only; -1 = field absent)
-rl_5h_pct=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // -1')
-rl_5h_reset=$(echo "$input" | jq -r '.rate_limits.five_hour.resets_at // 0')
-rl_7d_pct=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // -1')
-rl_7d_reset=$(echo "$input" | jq -r '.rate_limits.seven_day.resets_at // 0')
-
-remaining_tokens=$((context_size - current_used))
-[ "$remaining_tokens" -lt 0 ] && remaining_tokens=0
-current_time=$(date +%s)
-
-# Format number with k/M suffix
-fmt() {
-  local n=$1
-  if [ "$n" -ge 1000000 ] 2>/dev/null; then
-    awk "BEGIN {printf \"%.1fM\", $n/1000000}"
-  elif [ "$n" -ge 1000 ] 2>/dev/null; then
-    awk "BEGIN {printf \"%.1fk\", $n/1000}"
-  else
-    echo "${n:-0}"
-  fi
-}
-
-# --- Session tracking ---
-# LAST_STATE_FILE : {sid, tok (= context occupancy at last render), ts}
-# SESSION_FILE    : {ts (session start), cum (tokens consumed this session)}
-# COMPRESS_FILE   : {sid, count}
-#
-# total_input_tokens is occupancy, not a cumulative counter (v2.1.132+),
-# so we accumulate consumption as the sum of positive occupancy deltas.
-# An occupancy drop within the same session is a compaction, NOT a new
-# session — detect it BEFORE state files are overwritten.
-last_sid=""
-last_tok=0
-if [ -f "$LAST_STATE_FILE" ]; then
-  last_sid=$(jq -r '.sid // ""' "$LAST_STATE_FILE" 2>/dev/null)
-  last_tok=$(jq -r '.tok // 0' "$LAST_STATE_FILE" 2>/dev/null)
+has=0 st_start=0 st_cum=0 st_tok=0 st_cnt=0
+if [[ -f $state_file ]] && read -r a b c d < "$state_file" \
+   && [[ "$a $b $c $d" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]]; then
+  has=1 st_start=$a st_cum=$b st_tok=$c st_cnt=$d
 fi
 
-s_start=$current_time
-cum=0
-compress_count=0
+# --- One jq call does everything. total_input_tokens is occupancy, not a
+# cumulative counter, so consumption = sum of positive occupancy deltas.
+# A large occupancy drop within the same session is a compaction.
+out=$(jq -r \
+  --argjson now "$now" --argjson has "$has" \
+  --argjson start "$st_start" --argjson cum "$st_cum" \
+  --argjson tok "$st_tok" --argjson cnt "$st_cnt" '
+  def f1: (. * 10 | round) as $x | "\(($x / 10) | floor).\($x % 10)";
+  def fmt: if . >= 1000000 then (. / 1000000 | f1) + "M"
+           elif . >= 1000 then (. / 1000 | f1) + "k"
+           else tostring end;
+  def rep($n): if $n > 0 then . * $n else "" end;
+  def color: if . >= 90 then "🔴" elif . >= 75 then "🟠"
+             elif . >= 50 then "🟡" else "🟢" end;
 
-if [ "$session_id" = "$last_sid" ] && [ -f "$SESSION_FILE" ]; then
-  # Same session: accumulate delta
-  s_start=$(jq -r '.ts // 0' "$SESSION_FILE" 2>/dev/null)
-  [ "$s_start" -gt 0 ] 2>/dev/null || s_start=$current_time
-  cum=$(jq -r '.cum // 0' "$SESSION_FILE" 2>/dev/null)
-  compress_count=$(jq -r '.count // 0' "$COMPRESS_FILE" 2>/dev/null)
-  delta=$((current_used - last_tok))
-  if [ "$delta" -ge 0 ]; then
-    cum=$((cum + delta))
-  else
-    # Occupancy dropped: compaction if the drop is large enough
-    drop=$((-delta))
-    threshold=$((last_tok / 5))
-    [ "$threshold" -lt 10000 ] && threshold=10000
-    if [ "$drop" -ge "$threshold" ]; then
-      compress_count=$((compress_count + 1))
-    fi
-  fi
-else
-  # New session: start a fresh consumption counter
-  cum=$current_used
-fi
+  (.context_window.context_window_size // 200000) as $ctx
+  | (.context_window.total_input_tokens // 0) as $cur
+  | ([$ctx - $cur, 0] | max) as $rem
+  | (if $has == 1 then
+       ($cur - $tok) as $d
+       | if $d >= 0 then {s: $start, cum: ($cum + $d), cnt: $cnt}
+         else ([($tok / 5 | floor), 10000] | max) as $th
+              | {s: $start, cum: $cum,
+                 cnt: (if (0 - $d) >= $th then $cnt + 1 else $cnt end)}
+         end
+     else {s: $now, cum: $cur, cnt: 0} end) as $st
+  | ($now - $st.s) as $el
+  | (if $el > 10 and $st.cum > 0 then ($st.cum * 60 / $el | round) else 0 end) as $br
+  | (if $br > 0 then ($rem * 60 / $br | round) else -1 end) as $eta
+  | ($cur * 100 / $ctx | round) as $pct
+  | ([($pct / 10 | floor), 10] | min) as $fill
+  | (.rate_limits.five_hour // {}) as $r5
+  | (.rate_limits.seven_day // {}) as $r7
+  | [
+      "\($st.s) \($st.cum) \($cur) \($st.cnt)",
+      ((.model.display_name // "Unknown")
+       + (if ((.effort.level // "") | length) > 0
+          then "｜" + (.effort.level | (.[0:1] | ascii_upcase) + .[1:])
+          else "" end)),
+      ($cur | fmt), ($ctx | fmt),
+      (("█" | rep($fill)) + ("░" | rep(10 - $fill))),
+      ($pct | tostring),
+      (if $pct >= 90 then "🔴 Critical" elif $pct >= 70 then "🟠 Warning"
+       elif $pct >= 50 then "🟡 Caution" else "🟢 Good" end),
+      (.context_window.current_usage.input_tokens // 0 | fmt),
+      (.context_window.current_usage.cache_read_input_tokens // 0 | fmt),
+      (.context_window.current_usage.output_tokens // 0 | fmt),
+      ($rem | fmt),
+      (if $eta < 0 then "--"
+       elif $eta >= 3600 then ($eta / 3600 | f1) + "h"
+       elif $eta >= 60 then ($eta / 60 | round | tostring) + "min"
+       else "\($eta)s" end),
+      ($st.cnt | tostring),
+      (if $br > 0 then ($br | fmt) + "/min" else "--" end),
+      (($r5.used_percentage // -1) as $p | if $p >= 0 then "\($p | color) \($p)%" else "--" end),
+      ($r5.resets_at // 0 | tostring),
+      (($r7.used_percentage // -1) as $p | if $p >= 0 then "\($p | color) \($p)%" else "--" end),
+      ($r7.resets_at // 0 | tostring)
+    ] | join("\u001f")
+' <<< "$input")
 
-printf '{"ts":%d,"cum":%d}' "$s_start" "$cum" > "$SESSION_FILE"
-printf '{"sid":"%s","count":%d}' "$session_id" "$compress_count" > "$COMPRESS_FILE"
-printf '{"sid":"%s","tok":%d,"ts":%d}' "$session_id" "$current_used" "$current_time" > "$LAST_STATE_FILE"
+IFS="$US" read -r state model cur ctx bar pct perf cu_in cu_cache cu_out \
+  rem eta cnt burn rl5 rl5_reset rl7 rl7_reset <<< "$out"
 
-# Calculate burn rate & ETA (based on actual consumption, not occupancy)
-burn_rate_str="--"
-eta_str="--"
-elapsed=$((current_time - s_start))
-if [ "$elapsed" -gt 10 ] && [ "$cum" -gt 0 ]; then
-  br_val=$(awk "BEGIN {v=($cum * 60.0) / $elapsed; printf \"%.0f\", v}")
-  burn_rate_str="$(fmt "$br_val")/min"
-  if [ "$br_val" -gt 0 ] 2>/dev/null; then
-    eta_sec=$(awk "BEGIN {printf \"%.0f\", ($remaining_tokens * 60.0) / $br_val}")
-    if [ "$eta_sec" -ge 3600 ] 2>/dev/null; then
-      eta_str="$(awk "BEGIN {printf \"%.1f\", $eta_sec/3600}")h"
-    elif [ "$eta_sec" -ge 60 ] 2>/dev/null; then
-      eta_str="$(awk "BEGIN {printf \"%.0f\", $eta_sec/60}")min"
-    else
-      eta_str="${eta_sec}s"
-    fi
-  fi
-fi
+[[ -n $state ]] && printf '%s\n' "$state" > "$state_file"
 
-# Format real Anthropic rate limits (5h rolling / 7d weekly windows).
-# Colour by remaining headroom; show reset time if available.
-# Cross-platform reset formatting: GNU date, then BSD date.
+# Reset time: local "MM/DD HH:MM" via the printf builtin (no date fork)
 fmt_reset() {
-  local ts=$1
-  [ "${ts:-0}" -gt 0 ] 2>/dev/null || { echo ""; return; }
-  date -d "@$ts" +"%m/%d %H:%M" 2>/dev/null \
-    || date -r "$ts" +"%m/%d %H:%M" 2>/dev/null \
-    || echo ""
+  local -n _dst=$1
+  _dst=""
+  if [[ $2 =~ ^[0-9]+$ ]] && (( $2 > 0 )); then
+    printf -v _dst ' (%(%m/%d %H:%M)T)' "$2"
+  fi
 }
-
-rl_color() {
-  local p=$1
-  if [ "$p" -ge 90 ] 2>/dev/null; then echo "🔴"
-  elif [ "$p" -ge 75 ] 2>/dev/null; then echo "🟠"
-  elif [ "$p" -ge 50 ] 2>/dev/null; then echo "🟡"
-  else echo "🟢"; fi
-}
-
-# Assemble each window segment, or "--" when the field is absent (API sessions)
-if [ "$rl_5h_pct" -ge 0 ] 2>/dev/null; then
-  r=$(fmt_reset "$rl_5h_reset"); [ -n "$r" ] && r=" ($r)"
-  rl_5h_str="$(rl_color "$rl_5h_pct") ${rl_5h_pct}%${r}"
-else
-  rl_5h_str="--"
-fi
-if [ "$rl_7d_pct" -ge 0 ] 2>/dev/null; then
-  r=$(fmt_reset "$rl_7d_reset"); [ -n "$r" ] && r=" ($r)"
-  rl_7d_str="$(rl_color "$rl_7d_pct") ${rl_7d_pct}%${r}"
-else
-  rl_7d_str="--"
-fi
-
-# Build progress bar (input-only formula, same as used_percentage)
-pct_int=$(awk "BEGIN {printf \"%.0f\", ($current_used * 100.0) / $context_size}" 2>/dev/null || echo "0")
-filled=$((pct_int / 10))
-[ "$filled" -gt 10 ] && filled=10
-empty=$((10 - filled))
-bar=""
-for ((i=0; i<filled; i++)); do bar+="█"; done
-for ((i=0; i<empty; i++)); do bar+="░"; done
-
-# Performance zone indicator
-if [ "$pct_int" -ge 90 ]; then
-  perf="🔴 Critical"
-elif [ "$pct_int" -ge 70 ]; then
-  perf="🟠 Warning"
-elif [ "$pct_int" -ge 50 ]; then
-  perf="🟡 Caution"
-else
-  perf="🟢 Good"
-fi
+r5="" r7=""
+[[ $rl5 != "--" ]] && fmt_reset r5 "$rl5_reset"
+[[ $rl7 != "--" ]] && fmt_reset r7 "$rl7_reset"
 
 # Output (2 lines)
 # ⬇/⚡/⬆ = latest API call: fresh input / cache read / output
 # ⏱5h / 📅7d = real Anthropic rate-limit windows (subscription sessions)
-printf "🤖 %s │ 📊 %s/%s %s %d%% %s │ ⬇ %s ⚡ %s ⬆ %s │ 💡 残%s │ ⏳ ~%s │ 🔄 %d回\n🔥 %s │ ⏱ 5h:%s │ 📅 7d:%s" \
-  "$model" \
-  "$(fmt $current_used)" \
-  "$(fmt $context_size)" \
-  "$bar" \
-  "$pct_int" \
-  "$perf" \
-  "$(fmt $cu_in)" \
-  "$(fmt $cu_cache_read)" \
-  "$(fmt $cu_out)" \
-  "$(fmt $remaining_tokens)" \
-  "$eta_str" \
-  "$compress_count" \
-  "$burn_rate_str" \
-  "$rl_5h_str" \
-  "$rl_7d_str"
+printf "🤖 %s │ 📊 %s/%s %s %s%% %s │ ⬇ %s ⚡ %s ⬆ %s │ 💡 残%s │ ⏳ ~%s │ 🔄 %s回\n🔥 %s │ ⏱ 5h:%s │ 📅 7d:%s" \
+  "${model:-Unknown}" "${cur:-0}" "${ctx:-0}" "$bar" "${pct:-0}" "$perf" \
+  "${cu_in:-0}" "${cu_cache:-0}" "${cu_out:-0}" "${rem:-0}" "${eta:---}" "${cnt:-0}" \
+  "${burn:---}" "${rl5:---}$r5" "${rl7:---}$r7"
