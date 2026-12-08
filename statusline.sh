@@ -19,7 +19,8 @@
 #   - state is read/written with builtins, one file per session
 #     (the old shared .sl_*.json files mixed numbers across sessions)
 
-export PATH="$HOME/bin:$PATH"
+# jq may live in ~/bin, or in Scoop's shims on Windows (Git Bash does not always have them on PATH)
+export PATH="$HOME/bin:$HOME/scoop/shims:$PATH"
 
 STATE_DIR="$HOME/.claude/.sl"
 US=$'\x1f'   # field separator: non-whitespace, so empty fields survive `read`
