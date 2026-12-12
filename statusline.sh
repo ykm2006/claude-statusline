@@ -57,8 +57,26 @@ out=$(jq -r \
   def color: if . >= 90 then "🔴" elif . >= 75 then "🟠"
              elif . >= 50 then "🟡" else "🟢" end;
 
-  (.context_window.context_window_size // 200000) as $ctx
+  # used_percentage counts against the auto-compact window (400k by default on
+  # a 1M model), not against context_window_size, and the window itself is not
+  # passed. So work it out: the percentage is rounded, which leaves a range of
+  # windows; take the model limit if it is in the range, else the roundest number.
+  def window($cur; $pct; $ctx):
+    if $pct <= 0 or $cur <= 0 then $ctx
+    else ($cur * 100 / ($pct + 0.5)) as $lo
+         | ($cur * 100 / ($pct - 0.5)) as $hi
+         | if $ctx <= $hi then $ctx
+           else ([(100000, 50000, 10000, 1000) as $step
+                  | (($cur * 100 / $pct / $step | round) * $step)
+                  | select(. >= $lo and . <= $hi)]
+                 | first) // ($cur * 100 / $pct | round)
+           end
+    end;
+
+  (.context_window.context_window_size // 200000) as $model_ctx
   | (.context_window.total_input_tokens // 0) as $cur
+  | (.context_window.used_percentage // ($cur * 100 / $model_ctx) | round) as $pct
+  | window($cur; $pct; $model_ctx) as $ctx
   | ([$ctx - $cur, 0] | max) as $rem
   | (if $has == 1 then
        ($cur - $tok) as $d
@@ -71,7 +89,6 @@ out=$(jq -r \
   | ($now - $st.s) as $el
   | (if $el > 10 and $st.cum > 0 then ($st.cum * 60 / $el | round) else 0 end) as $br
   | (if $br > 0 then ($rem * 60 / $br | round) else -1 end) as $eta
-  | ($cur * 100 / $ctx | round) as $pct
   | ([($pct / 10 | floor), 10] | min) as $fill
   | (.rate_limits.five_hour // {}) as $r5
   | (.rate_limits.seven_day // {}) as $r7
